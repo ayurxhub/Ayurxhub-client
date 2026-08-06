@@ -15,12 +15,25 @@ const AuthContext = createContext(null);
 
 const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:5000/api";
 
-// ─── Retry helper ─────────────────────────────────────────────────────────────
-// Retries a promise-returning fn up to `attempts` times with exponential backoff.
-// Only gives up (and propagates the error) after all retries are exhausted.
-// This is the core fix for Render free-tier cold starts: a 50-60s spin-up delay
-// causes the refresh request to time out, which previously triggered an immediate
-// logout. With retries, we wait out the cold start instead.
+// ─── Single-flight refresh ─────────────────────────────────────────────────
+// Ensures only one /auth/refresh request is ever in-flight at a time within
+// this tab. Refresh tokens rotate on every use, so two simultaneous callers
+// (interceptor + interval) racing on the same token causes a real 401 for
+// whichever one loses.
+let refreshInFlight = null;
+
+const sharedRefresh = () => {
+    if (!refreshInFlight) {
+        refreshInFlight = axios
+            .post(`${API}/auth/refresh`, {}, { withCredentials: true, timeout: 20000 })
+            .finally(() => {
+                refreshInFlight = null;
+            });
+    }
+    return refreshInFlight;
+};
+
+// ─── Retry helper ─────────────────────────────────────────────────────────
 const withRetry = async (fn, attempts = 3, delayMs = 2000) => {
     let lastError;
     for (let i = 0; i < attempts; i++) {
@@ -28,7 +41,6 @@ const withRetry = async (fn, attempts = 3, delayMs = 2000) => {
             return await fn();
         } catch (err) {
             lastError = err;
-            // Don't retry on 401/403 — those are real auth errors, not transient failures
             const status = err?.response?.status;
             if (status === 401 || status === 403) throw err;
             if (i < attempts - 1) {
@@ -73,11 +85,7 @@ export function AuthProvider({ children }) {
                     original._retry = true;
 
                     try {
-                        // FIX: retry the refresh up to 3 times with backoff so a
-                        // Render cold-start timeout doesn't cause a false logout
-                        const res = await withRetry(() =>
-                            axios.post(`${API}/auth/refresh`, {}, { withCredentials: true })
-                        );
+                        const res = await withRetry(() => sharedRefresh());
 
                         accessTokenRef.current = res.data.accessToken;
                         original.headers = original.headers || {};
@@ -85,7 +93,6 @@ export function AuthProvider({ children }) {
 
                         return instance(original);
                     } catch {
-                        // Only reach here after all retries failed — genuine session expiry
                         accessTokenRef.current = null;
                         setUser(null);
                     }
@@ -115,10 +122,6 @@ export function AuthProvider({ children }) {
     // ── On mount: restore session from the HttpOnly refresh-token cookie ──────
     useEffect(() => {
         const initAuth = async () => {
-            // Keep retrying for up to 90 seconds — enough to outlast Render's
-            // free-tier cold start (typically 50-60s). Uses exponential backoff
-            // capped at 15s so we don't hammer a starting server.
-            // Only stops early for real 401/403 (no session / invalid token).
             const refreshWithColdStartTolerance = async () => {
                 const TIMEOUT = 90_000;
                 const start = Date.now();
@@ -127,16 +130,11 @@ export function AuthProvider({ children }) {
 
                 while (Date.now() - start < TIMEOUT) {
                     try {
-                        return await axios.post(
-                            `${API}/auth/refresh`, {},
-                            { withCredentials: true, timeout: 20000 }
-                        );
+                        return await sharedRefresh();
                     } catch (err) {
                         lastError = err;
                         const status = err?.response?.status;
-                        // Real auth failure — stop immediately, no point retrying
                         if (status === 401 || status === 403) throw err;
-                        // Network/timeout — wait and retry if still within window
                         const remaining = TIMEOUT - (Date.now() - start);
                         if (remaining > delay) {
                             await new Promise(r => setTimeout(r, delay));
@@ -163,7 +161,6 @@ export function AuthProvider({ children }) {
                     setUser(me.data.user);
                 }
             } catch {
-                // Genuine failure after full retry window — no valid session
                 setUser(null);
             } finally {
                 setLoading(false);
@@ -183,29 +180,27 @@ export function AuthProvider({ children }) {
             return;
         }
 
-        // FIX 1: Fire at 12 minutes instead of 14 — gives 3 minutes of breathing
-        // room for cold-start delays (Render can take 50-60s to wake up).
-        // The access token itself lives 15 minutes, so 12 → 3min window is safe.
-        //
-        // FIX 2: On failure, retry with backoff before logging out.
-        // A transient Render cold-start timeout previously caused an immediate
-        // logout on every user across every device within 5-10 minutes.
+        // Jitter (±90s) so concurrent users' 12-minute timers don't all fire
+        // in the same instant and hammer the free-tier DB simultaneously.
+        const BASE_INTERVAL = 12 * 60 * 1000;
+        const JITTER = 90 * 1000;
+        const intervalDelay = BASE_INTERVAL + (Math.random() * JITTER * 2 - JITTER);
+
         intervalRef.current = setInterval(async () => {
             try {
+                // Wider retry budget (5 attempts, up to ~78s) — free-tier DB
+                // can be genuinely slow under load, not just briefly down.
                 const res = await withRetry(
-                    () => axios.post(`${API}/auth/refresh`, {}, { withCredentials: true }),
-                    3,    // 3 attempts
-                    3000  // starting delay 3s → 6s → 12s (total up to ~21s)
+                    () => sharedRefresh(),
+                    5,
+                    3000
                 );
                 accessTokenRef.current = res.data.accessToken;
-                // Keep user state fresh if the backend returns updated user data
                 if (res.data.user) setUser(res.data.user);
             } catch {
-                // Only reach here if all 3 retries failed — genuine expiry or
-                // the refresh token itself is gone/invalid. Log out cleanly.
                 await logout();
             }
-        }, 12 * 60 * 1000); // 12 minutes
+        }, intervalDelay);
 
         return () => {
             if (intervalRef.current) {
