@@ -807,7 +807,7 @@ export default function LandingPage() {
           className="footer-bottom"
         >
           <span>© 2026 AyuRxHub Clinical Sanctuary. All rights reserved.</span>
-         <a  href="https://deployclub.co"  target="_blank"  rel="noopener"  style={{  color:  "#64748b",  textDecoration:  "none"  }}>Site  by  Deploy  Club
+         <a  href="https://deployclub.co"  target="_blank"  rel="noopener"  style={{  color:  "#64748b",  textDecoration:  "none"  }}>Site  by  Deploy  Club</a>
 
           <span style={{ opacity: 0.7 }}>
             Designed for Ayurveda Professionals
